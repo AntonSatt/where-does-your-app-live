@@ -9,9 +9,11 @@ and a CDN in front of your app decrypts every request on its own network.
 This app follows a domain through DNS to the networks that actually serve it
 and tells you who owns them.
 
-**Try it live:** <https://where-does-your-app-live.nf151wxjuy.01409dl07b.ankra.cc>,
-running on Kubernetes on UpCloud in Warsaw, deployed with Ankra. It is a demo
-deployment and will be taken down in December 2026.
+**Try it live:** <https://wdyal.antonsatt.com>, on K3s on Oracle Cloud's free
+tier, deployed with Argo CD. Oracle is a US company, so the app rates its own
+home as US-owned: the owner decides, not where the servers stand. The first
+version ran European all the way, on Kubernetes on UpCloud in Warsaw, deployed
+with Ankra.
 
 ## What it checks
 
