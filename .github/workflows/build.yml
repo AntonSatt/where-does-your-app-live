@@ -2,7 +2,8 @@ name: Build and publish image
 
 # Builds an ARM64 image for a k3s node and publishes it to GHCR with an
 # immutable commit tag. Deploying is a separate, reviewed change: bump the tag
-# in the infrastructure repository's manifest.
+# in the infrastructure repository's manifest. Pull requests (Dependabot's
+# included) run the same tests, build and smoke test, but publish nothing.
 
 on:
   push:
@@ -11,11 +12,17 @@ on:
     paths-ignore:
       - "README.md"
       - "LICENSE"
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - "README.md"
+      - "LICENSE"
   workflow_dispatch:
 
 concurrency:
-  group: where-does-your-app-live-image
-  cancel-in-progress: false
+  group: where-does-your-app-live-image-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -81,11 +88,13 @@ jobs:
           docker rm --force smoke
 
       - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
         run: |
           printf '%s' "${{ secrets.GITHUB_TOKEN }}" | \
             docker login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
 
       - name: Publish immutable tag
+        if: github.event_name != 'pull_request'
         run: |
           docker push "${IMAGE_NAME}:${GITHUB_SHA}"
           echo "Published ${IMAGE_NAME}:${GITHUB_SHA}" >> "${GITHUB_STEP_SUMMARY}"
