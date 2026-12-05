@@ -115,7 +115,7 @@ def test_postgres_history_matches_the_memory_history():
                 for e in entries:
                     await board.record(e)
                     await memory.record(e)
-                return await board.history(changes=1), await memory.history(changes=1)
+                return await board.history(changes=1, per_day=2), await memory.history(changes=1, per_day=2)
             finally:
                 await board.close()
         finally:
@@ -126,3 +126,5 @@ def test_postgres_history_matches_the_memory_history():
     assert from_sql == from_python
     assert from_sql["lookups"] == 11 and from_sql["domains"] == 5 and from_sql["changed"] == 2
     assert [c["domain"] for c in from_sql["changes"]] == ["d.com"]
+    # Lists capped at two per day, counts never capped (holds whichever side of midnight UTC this runs).
+    assert all(len(d["entries"]) == min(d["domains"], 2) for d in from_sql["days"])
