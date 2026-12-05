@@ -1,9 +1,13 @@
-"""Tonight's board: every domain checked recently, with its verdict.
+"""Tonight's board and its history: every domain checked, with its verdict.
 
 With DATABASE_URL (or the standard PG* variables) set, the board lives in
 Postgres and every replica shares it. Without them, the board lives in
 memory: fine on a laptop, but each replica keeps its own list and a restart
 empties it.
+
+The board shows the latest verdict per domain from the last few hours. The
+history keeps every lookup, so it can count domains per day and notice when
+a domain's verdict changes, say when a company moves off AWS.
 """
 
 from __future__ import annotations
@@ -12,9 +16,9 @@ import asyncio
 import ipaddress
 import logging
 import os
-from collections import OrderedDict
+from collections import deque
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 import asyncpg
 
@@ -23,6 +27,8 @@ log = logging.getLogger(__name__)
 WINDOW_HOURS = float(os.environ.get("BOARD_WINDOW_HOURS", "12"))
 SHOWN = 50
 COUNTED = 500
+HISTORY_DAYS = 14
+CHANGES_SHOWN = 20
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS lookups (
@@ -34,6 +40,7 @@ CREATE TABLE IF NOT EXISTS lookups (
     looked_up_at  timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS lookups_looked_up_at_idx ON lookups (looked_up_at DESC);
+CREATE INDEX IF NOT EXISTS lookups_domain_idx ON lookups (domain, looked_up_at);
 """
 
 # Any fixed number works, as long as every replica takes the same one.
@@ -116,26 +123,96 @@ def window_start() -> datetime:
     return datetime.now(timezone.utc) - timedelta(hours=WINDOW_HOURS)
 
 
+def history_start(days: int, now: datetime | None = None) -> datetime:
+    """Midnight UTC at the start of the oldest day the history shows."""
+    today = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).date()
+    return datetime.combine(today - timedelta(days=days - 1), time.min, tzinfo=timezone.utc)
+
+
+def _ordered(counts: dict[str, int]) -> dict[str, int]:
+    known = {code: counts[code] for code in VERDICT_ORDER if counts.get(code)}
+    return known | {code: n for code, n in counts.items() if code not in known and n}
+
+
+def _day_rows(per_day: dict[date, dict[str, int]]) -> list[dict]:
+    return [
+        {"day": day.isoformat(), "domains": sum(counts.values()), "counts": _ordered(counts)}
+        for day, counts in sorted(per_day.items(), reverse=True)
+    ]
+
+
+def history_from_entries(entries: list[Entry], days: int, changes: int, now: datetime | None = None) -> dict:
+    """The history from a list of lookups, oldest first. PostgresBoard.history
+    computes the same thing in SQL; the tests hold the two to one answer.
+
+    - days: per UTC day, the domains checked that day, each counted once with
+      its last verdict of the day. Only days with lookups, newest first.
+    - changes: the latest change per domain, newest first. "unknown" is left
+      out, since it usually means a lookup that half failed, not a move.
+    """
+    start = history_start(days, now)
+    per_day: dict[date, dict[str, str]] = {}
+    last: dict[str, str] = {}
+    moves: dict[str, dict] = {}
+    for e in sorted(entries, key=lambda e: e.at):
+        if e.at >= start:
+            per_day.setdefault(e.at.astimezone(timezone.utc).date(), {})[e.domain] = e.verdict
+        if e.verdict == "unknown":
+            continue
+        before = last.get(e.domain)
+        if before is not None and before != e.verdict:
+            moves[e.domain] = {"domain": e.domain, "from": before, "to": e.verdict, "at": e.at}
+        last[e.domain] = e.verdict
+    counted = {day: _count(verdicts.values()) for day, verdicts in per_day.items()}
+    newest = sorted(moves.values(), key=lambda m: m["at"], reverse=True)
+    return {
+        "since": min((e.at for e in entries), default=None),
+        "lookups": len(entries),
+        "domains": len({e.domain for e in entries}),
+        "changed": len(moves),
+        "days": _day_rows(counted),
+        "changes": newest[:changes],
+    }
+
+
+def _count(verdicts) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for v in verdicts:
+        counts[v] = counts.get(v, 0) + 1
+    return counts
+
+
+def history_to_json(h: dict) -> dict:
+    return {
+        **h,
+        "since": h["since"].isoformat() if h["since"] else None,
+        "changes": [{**c, "at": c["at"].isoformat()} for c in h["changes"]],
+    }
+
+
 class MemoryBoard:
     storage = "memory"
 
-    def __init__(self, max_items: int = 1000, note: str | None = None) -> None:
-        self._items: OrderedDict[str, Entry] = OrderedDict()
-        self._max = max_items
+    def __init__(self, max_items: int = 5000, note: str | None = None) -> None:
+        # Every lookup, oldest first. The oldest fall off once it is full.
+        self._log: deque[Entry] = deque(maxlen=max_items)
         self.note = note
 
     async def record(self, entry: Entry) -> None:
-        self._items.pop(entry.domain, None)
-        self._items[entry.domain] = entry
-        while len(self._items) > self._max:
-            self._items.popitem(last=False)
+        self._log.append(entry)
 
     async def recent(self, since: datetime, limit: int) -> list[Entry]:
-        newest_first = [e for e in reversed(self._items.values()) if e.at >= since]
+        latest: dict[str, Entry] = {}
+        for e in reversed(self._log):
+            latest.setdefault(e.domain, e)
+        newest_first = sorted((e for e in latest.values() if e.at >= since), key=lambda e: e.at, reverse=True)
         return newest_first[:limit]
 
+    async def history(self, days: int = HISTORY_DAYS, changes: int = CHANGES_SHOWN) -> dict:
+        return history_from_entries(list(self._log), days, changes)
+
     def oldest_first(self) -> list[Entry]:
-        return list(self._items.values())
+        return list(self._log)
 
     async def close(self) -> None:
         pass
@@ -188,6 +265,60 @@ class PostgresBoard:
             limit,
         )
         return [Entry(r["domain"], r["verdict"], r["owner"], r["owner_country"], r["looked_up_at"]) for r in rows]
+
+    async def history(self, days: int = HISTORY_DAYS, changes: int = CHANGES_SHOWN) -> dict:
+        """Same answer as history_from_entries, computed in the database."""
+        async with self._pool.acquire() as conn:
+            totals = await conn.fetchrow(
+                "SELECT count(*) AS lookups, count(DISTINCT domain) AS domains, min(looked_up_at) AS since FROM lookups")
+            day_rows = await conn.fetch(
+                """
+                SELECT day, verdict, count(*) AS n FROM (
+                    SELECT DISTINCT ON (day, domain) day, domain, verdict FROM (
+                        SELECT (looked_up_at AT TIME ZONE 'UTC')::date AS day, domain, verdict, looked_up_at, id
+                        FROM lookups
+                        WHERE looked_up_at >= $1
+                    ) t
+                    ORDER BY day, domain, looked_up_at DESC, id DESC
+                ) last_of_day
+                GROUP BY day, verdict
+                """,
+                history_start(days),
+            )
+            move_rows = await conn.fetch(
+                """
+                WITH seq AS (
+                    SELECT domain, verdict, looked_up_at,
+                           lag(verdict) OVER (PARTITION BY domain ORDER BY looked_up_at, id) AS before
+                    FROM lookups
+                    WHERE verdict <> 'unknown'
+                ), moves AS (
+                    SELECT DISTINCT ON (domain) domain, before, verdict, looked_up_at
+                    FROM seq
+                    WHERE before IS NOT NULL AND before <> verdict
+                    ORDER BY domain, looked_up_at DESC
+                )
+                SELECT domain, before, verdict, looked_up_at, count(*) OVER () AS total
+                FROM moves
+                ORDER BY looked_up_at DESC
+                LIMIT $1
+                """,
+                changes,
+            )
+        per_day: dict[date, dict[str, int]] = {}
+        for r in day_rows:
+            per_day.setdefault(r["day"], {})[r["verdict"]] = r["n"]
+        return {
+            "since": totals["since"],
+            "lookups": totals["lookups"],
+            "domains": totals["domains"],
+            "changed": move_rows[0]["total"] if move_rows else 0,
+            "days": _day_rows(per_day),
+            "changes": [
+                {"domain": r["domain"], "from": r["before"], "to": r["verdict"], "at": r["looked_up_at"]}
+                for r in move_rows
+            ],
+        }
 
     async def close(self) -> None:
         await self._pool.close()

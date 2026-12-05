@@ -199,6 +199,35 @@
     .board-list .o { grid-column: 1 / -1; }
   }
 
+  /* History: every lookup kept, per day and the domains that moved */
+  .history { margin-block-start: clamp(3rem, 2rem + 4vw, 5rem); }
+  .history h2 { margin: 0 0 0.5rem; font-size: 1.2rem; line-height: 1.3; }
+  .history h2::before { content: "## " / ""; color: var(--accent); }
+  .history h3 { margin: 2rem 0 0.5rem; font-size: 1rem; line-height: 1.3; }
+  .history h3::before { content: "### " / ""; color: var(--accent); }
+  .history .board-sum b, .mix b { color: var(--z); }
+  .days { list-style: none; margin: 0; padding: 0; border-block-start: 1px dashed var(--rule); }
+  .days li {
+    display: grid;
+    grid-template-columns: 11ch minmax(4rem, 14rem) 4ch minmax(0, 1fr);
+    align-items: center;
+    gap: 0.15rem 1rem;
+    padding-block: 0.45rem;
+    border-block-end: 1px dashed var(--rule);
+  }
+  .days time { color: var(--muted); white-space: nowrap; }
+  .track { display: block; block-size: 0.8rem; }
+  .bar { display: block; block-size: 100%; inline-size: max(2px, calc(var(--w) * 1%)); background: var(--accent); }
+  .days .n { text-align: end; font-weight: 700; }
+  .mix { color: var(--muted); }
+  .move > span { color: var(--z); font-weight: 700; }
+  .move > span + span::before { content: " → " / " to "; color: var(--muted); font-weight: 400; }
+  .empty { margin: 0; color: var(--muted); max-inline-size: 70ch; text-wrap: pretty; grid-column: 1 / -1; }
+  @media (width < 40em) {
+    .days li { grid-template-columns: 11ch minmax(0, 1fr) 4ch; }
+    .days .mix { grid-column: 1 / -1; }
+  }
+
   .how { margin-block-start: clamp(3rem, 2rem + 4vw, 5rem); max-inline-size: 70ch; }
   .how h2 { margin: 0 0 0.75rem; font-size: 1.2rem; line-height: 1.3; }
   .how h2::before { content: "## " / ""; color: var(--accent); }
@@ -262,6 +291,15 @@
     <p class="board-sum" id="board-sum"></p>
     <ol class="board-list" id="board-list"></ol>
     <p class="board-meta" id="board-meta"></p>
+  </section>
+
+  <section class="history" id="history" aria-labelledby="history-title" hidden>
+    <h2 id="history-title">History</h2>
+    <p class="board-sum" id="history-sum"></p>
+    <ol class="days" id="history-days" aria-label="Domains checked per day"></ol>
+    <h3>Changed verdict</h3>
+    <ol class="board-list" id="history-moves"></ol>
+    <p class="board-meta" id="history-meta"></p>
   </section>
 
   <section class="how" aria-labelledby="how-title">
@@ -462,7 +500,7 @@
       const body = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(body.error || `Something went wrong (${res.status}).`);
       render(body);
-      loadBoard();
+      refresh();
     } catch (e) {
       out.replaceChildren();
       showError(e.message || "Something went wrong.");
@@ -543,18 +581,79 @@
     }
   }
 
-  boardList.addEventListener("click", e => {
-    const a = e.target.closest("a");
-    if (!a || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-    e.preventDefault();
-    window.scrollTo({ top: 0 });
-    check(a.textContent, true);
-  });
-  setInterval(() => { if (document.visibilityState === "visible") loadBoard(); }, 30000);
-  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") loadBoard(); });
+  // History: every lookup kept, so it can count days and notice a domain that moved.
+  const hist = document.getElementById("history");
+  const histSum = document.getElementById("history-sum");
+  const histDays = document.getElementById("history-days");
+  const histMoves = document.getElementById("history-moves");
+  const histMeta = document.getElementById("history-meta");
+  const DAY = new Intl.DateTimeFormat("en-GB", { weekday: "short", day: "numeric", month: "short", timeZone: "UTC" });
+  const DATE = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+  const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+  const verdictWord = code => h("span", { class: VERDICT_ZONE[code] || "z-unknown" }, SHORT[code] || code);
+
+  function renderHistory(x) {
+    if (!x.lookups) { hist.hidden = true; return; }
+    histSum.replaceChildren(`Since ${DATE.format(new Date(x.since))}: `, h("b", {}, x.lookups),
+      ` ${x.lookups === 1 ? "lookup" : "lookups"} of `, h("b", {}, x.domains),
+      ` ${x.domains === 1 ? "domain" : "domains"}.`);
+
+    const max = Math.max(1, ...x.days.map(d => d.domains));
+    histDays.replaceChildren(...x.days.map(d => h("li", {},
+      h("time", { datetime: d.day }, DAY.format(new Date(`${d.day}T00:00:00Z`))),
+      h("span", { class: "track", "aria-hidden": "true" },
+        h("span", { class: "bar", style: `--w:${(100 * d.domains / max).toFixed(1)}` })),
+      h("span", { class: "n" }, d.domains, h("span", { class: "sr-only" }, d.domains === 1 ? " domain:" : " domains:")),
+      h("span", { class: "mix" }, Object.entries(d.counts).flatMap(([code, n], i) => [
+        i ? " · " : null, h("span", { class: VERDICT_ZONE[code] || "z-unknown" }, h("b", {}, n), ` ${SHORT[code] || code}`),
+      ])),
+    )));
+    if (!x.days.length) histDays.replaceChildren(h("li", {}, h("span", { class: "empty" }, `Nothing checked in the last ${x.days_shown} days.`)));
+
+    if (x.changes.length) {
+      histMoves.replaceChildren(...x.changes.map(c => h("li", {},
+        h("a", { href: `/?d=${encodeURIComponent(c.domain)}` }, c.domain),
+        h("span", { class: "move" }, verdictWord(c.from), verdictWord(c.to)),
+        h("span", { class: "o" }, DATE.format(new Date(c.at))),
+      )));
+    } else {
+      histMoves.replaceChildren(h("li", {}, h("span", { class: "empty" },
+        "None yet. When a domain checked here before comes back with a new verdict, say after a move from AWS to a European host, it shows up here.")));
+    }
+    const more = x.changed > x.changes.length ? ` Showing the latest ${x.changes.length} of ${x.changed}.` : "";
+    const where = x.storage === "postgres"
+      ? "Every lookup that goes on the board is kept in Postgres."
+      : "Kept in memory on this server, so the history starts over on restart.";
+    histMeta.textContent = `${where} Days in UTC, from the last ${plural(x.days_shown, "day", "days")}.${more}`;
+    hist.hidden = false;
+  }
+
+  async function loadHistory() {
+    try {
+      const res = await fetch("/api/history");
+      if (!res.ok) throw new Error(String(res.status));
+      renderHistory(await res.json());
+    } catch {
+      hist.hidden = true;
+    }
+  }
+
+  function refresh() { loadBoard(); loadHistory(); }
+
+  for (const list of [boardList, histMoves]) {
+    list.addEventListener("click", e => {
+      const a = e.target.closest("a");
+      if (!a || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      e.preventDefault();
+      window.scrollTo({ top: 0 });
+      check(a.textContent, true);
+    });
+  }
+  setInterval(() => { if (document.visibilityState === "visible") refresh(); }, 30000);
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") refresh(); });
 
   const initial = new URLSearchParams(location.search).get("d");
-  if (initial) check(initial, false); else { input.focus(); loadBoard(); }
+  if (initial) check(initial, false); else { input.focus(); refresh(); }
 })();
 </script>
 </body>

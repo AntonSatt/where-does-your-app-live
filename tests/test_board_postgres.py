@@ -83,3 +83,46 @@ def test_replicas_starting_together_and_pg_variables(monkeypatch):
         return seen
 
     assert asyncio.run(run()) == [1, 1, 1]  # one shared table, every replica sees the lookup
+
+
+def test_postgres_history_matches_the_memory_history():
+    """The SQL and the Python version of the history must give one answer."""
+    from app.board import MemoryBoard
+
+    day = 24 * 60
+    entries = [
+        Entry("old.com", "european", None, None, at(40 * day)),
+        Entry("a.com", "european", "Hetzner", "DE", at(2 * day)),
+        Entry("a.com", "european", "Hetzner", "DE", at(day + 30)),
+        Entry("b.com", "us_owned", "Amazon Web Services", "US", at(day + 20)),
+        Entry("a.com", "us_front_door", "Cloudflare", "US", at(50)),
+        Entry("c.com", "unknown", None, None, at(40)),
+        Entry("c.com", "european", "UpCloud", "FI", at(30)),
+        Entry("d.com", "european", None, None, at(25)),
+        Entry("d.com", "us_owned", None, None, at(20)),
+        Entry("d.com", "european", None, None, at(15)),
+        Entry("b.com", "unknown", None, None, at(10)),
+    ]
+    schema = f"test_board_{secrets.token_hex(4)}"
+
+    async def run():
+        admin = await asyncpg.connect(DSN)
+        await admin.execute(f'CREATE SCHEMA "{schema}"')
+        memory = MemoryBoard()
+        try:
+            board = await PostgresBoard.connect(DSN, search_path=schema)
+            try:
+                for e in entries:
+                    await board.record(e)
+                    await memory.record(e)
+                return await board.history(changes=1), await memory.history(changes=1)
+            finally:
+                await board.close()
+        finally:
+            await admin.execute(f'DROP SCHEMA "{schema}" CASCADE')
+            await admin.close()
+
+    from_sql, from_python = asyncio.run(run())
+    assert from_sql == from_python
+    assert from_sql["lookups"] == 11 and from_sql["domains"] == 5 and from_sql["changed"] == 2
+    assert [c["domain"] for c in from_sql["changes"]] == ["d.com"]
