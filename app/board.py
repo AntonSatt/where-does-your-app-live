@@ -29,6 +29,7 @@ SHOWN = 50
 COUNTED = 500
 HISTORY_DAYS = 14
 CHANGES_SHOWN = 20
+DAY_LISTED = 50  # domains listed per day; the count still covers all of them
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS lookups (
@@ -134,43 +135,55 @@ def _ordered(counts: dict[str, int]) -> dict[str, int]:
     return known | {code: n for code, n in counts.items() if code not in known and n}
 
 
-def _day_rows(per_day: dict[date, dict[str, int]]) -> list[dict]:
+def _listed(e: Entry) -> dict:
+    return {"domain": e.domain, "verdict": e.verdict, "owner": e.owner, "owner_country": e.owner_country}
+
+
+def _day_rows(counts: dict[date, dict[str, int]], listed: dict[date, list[dict]]) -> list[dict]:
     return [
-        {"day": day.isoformat(), "domains": sum(counts.values()), "counts": _ordered(counts)}
-        for day, counts in sorted(per_day.items(), reverse=True)
+        {"day": day.isoformat(), "domains": sum(c.values()), "counts": _ordered(c), "entries": listed.get(day, [])}
+        for day, c in sorted(counts.items(), reverse=True)
     ]
 
 
-def history_from_entries(entries: list[Entry], days: int, changes: int, now: datetime | None = None) -> dict:
+def history_from_entries(
+    entries: list[Entry], days: int, changes: int, per_day: int = DAY_LISTED, now: datetime | None = None
+) -> dict:
     """The history from a list of lookups, oldest first. PostgresBoard.history
     computes the same thing in SQL; the tests hold the two to one answer.
 
     - days: per UTC day, the domains checked that day, each counted once with
-      its last verdict of the day. Only days with lookups, newest first.
+      its last verdict of the day. Only days with lookups, newest first, and
+      up to per_day of the domains listed, the most recently checked first.
     - changes: the latest change per domain, newest first. "unknown" is left
       out, since it usually means a lookup that half failed, not a move.
     """
     start = history_start(days, now)
-    per_day: dict[date, dict[str, str]] = {}
+    last_of_day: dict[date, dict[str, Entry]] = {}
     last: dict[str, str] = {}
     moves: dict[str, dict] = {}
     for e in sorted(entries, key=lambda e: e.at):
         if e.at >= start:
-            per_day.setdefault(e.at.astimezone(timezone.utc).date(), {})[e.domain] = e.verdict
+            last_of_day.setdefault(e.at.astimezone(timezone.utc).date(), {})[e.domain] = e
         if e.verdict == "unknown":
             continue
         before = last.get(e.domain)
         if before is not None and before != e.verdict:
             moves[e.domain] = {"domain": e.domain, "from": before, "to": e.verdict, "at": e.at}
         last[e.domain] = e.verdict
-    counted = {day: _count(verdicts.values()) for day, verdicts in per_day.items()}
+    counted = {day: _count(e.verdict for e in seen.values()) for day, seen in last_of_day.items()}
+    # Newest first, by domain when two share a time (as ORDER BY looked_up_at DESC, domain).
+    listed = {
+        day: [_listed(e) for e in sorted(sorted(seen.values(), key=lambda e: e.domain), key=lambda e: e.at, reverse=True)][:per_day]
+        for day, seen in last_of_day.items()
+    }
     newest = sorted(moves.values(), key=lambda m: m["at"], reverse=True)
     return {
         "since": min((e.at for e in entries), default=None),
         "lookups": len(entries),
         "domains": len({e.domain for e in entries}),
         "changed": len(moves),
-        "days": _day_rows(counted),
+        "days": _day_rows(counted, listed),
         "changes": newest[:changes],
     }
 
@@ -208,8 +221,8 @@ class MemoryBoard:
         newest_first = sorted((e for e in latest.values() if e.at >= since), key=lambda e: e.at, reverse=True)
         return newest_first[:limit]
 
-    async def history(self, days: int = HISTORY_DAYS, changes: int = CHANGES_SHOWN) -> dict:
-        return history_from_entries(list(self._log), days, changes)
+    async def history(self, days: int = HISTORY_DAYS, changes: int = CHANGES_SHOWN, per_day: int = DAY_LISTED) -> dict:
+        return history_from_entries(list(self._log), days, changes, per_day)
 
     def oldest_first(self) -> list[Entry]:
         return list(self._log)
@@ -266,7 +279,7 @@ class PostgresBoard:
         )
         return [Entry(r["domain"], r["verdict"], r["owner"], r["owner_country"], r["looked_up_at"]) for r in rows]
 
-    async def history(self, days: int = HISTORY_DAYS, changes: int = CHANGES_SHOWN) -> dict:
+    async def history(self, days: int = HISTORY_DAYS, changes: int = CHANGES_SHOWN, per_day: int = DAY_LISTED) -> dict:
         """Same answer as history_from_entries, computed in the database."""
         async with self._pool.acquire() as conn:
             totals = await conn.fetchrow(
@@ -284,6 +297,27 @@ class PostgresBoard:
                 GROUP BY day, verdict
                 """,
                 history_start(days),
+            )
+            listed_rows = await conn.fetch(
+                """
+                SELECT day, domain, verdict, owner, owner_country FROM (
+                    SELECT *, row_number() OVER (PARTITION BY day ORDER BY looked_up_at DESC, domain) AS rn
+                    FROM (
+                        SELECT DISTINCT ON (day, domain) day, domain, verdict, owner, owner_country, looked_up_at
+                        FROM (
+                            SELECT (looked_up_at AT TIME ZONE 'UTC')::date AS day,
+                                   domain, verdict, owner, owner_country, looked_up_at, id
+                            FROM lookups
+                            WHERE looked_up_at >= $1
+                        ) t
+                        ORDER BY day, domain, looked_up_at DESC, id DESC
+                    ) last_of_day
+                ) ranked
+                WHERE rn <= $2
+                ORDER BY day, rn
+                """,
+                history_start(days),
+                per_day,
             )
             move_rows = await conn.fetch(
                 """
@@ -305,15 +339,19 @@ class PostgresBoard:
                 """,
                 changes,
             )
-        per_day: dict[date, dict[str, int]] = {}
+        counts: dict[date, dict[str, int]] = {}
         for r in day_rows:
-            per_day.setdefault(r["day"], {})[r["verdict"]] = r["n"]
+            counts.setdefault(r["day"], {})[r["verdict"]] = r["n"]
+        listed: dict[date, list[dict]] = {}
+        for r in listed_rows:
+            listed.setdefault(r["day"], []).append(
+                {"domain": r["domain"], "verdict": r["verdict"], "owner": r["owner"], "owner_country": r["owner_country"]})
         return {
             "since": totals["since"],
             "lookups": totals["lookups"],
             "domains": totals["domains"],
             "changed": move_rows[0]["total"] if move_rows else 0,
-            "days": _day_rows(per_day),
+            "days": _day_rows(counts, listed),
             "changes": [
                 {"domain": r["domain"], "from": r["before"], "to": r["verdict"], "at": r["looked_up_at"]}
                 for r in move_rows

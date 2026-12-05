@@ -207,15 +207,29 @@
   .history h3::before { content: "### " / ""; color: var(--accent); }
   .history .board-sum b, .mix b { color: var(--z); }
   .days { list-style: none; margin: 0; padding: 0; border-block-start: 1px dashed var(--rule); }
-  .days li {
+  .days > li { border-block-end: 1px dashed var(--rule); }
+  .days details { margin: 0; }
+  /* Each day opens to the domains checked that day. */
+  .days summary {
     display: grid;
-    grid-template-columns: 11ch minmax(4rem, 14rem) 4ch minmax(0, 1fr);
+    grid-template-columns: 13ch minmax(4rem, 14rem) 4ch minmax(0, 1fr);
     align-items: center;
     gap: 0.15rem 1rem;
     padding-block: 0.45rem;
-    border-block-end: 1px dashed var(--rule);
+    inline-size: auto;
+    color: inherit;
+    list-style: none;
+    cursor: pointer;
   }
+  .days summary::-webkit-details-marker { display: none; }
+  .days summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .days time { color: var(--muted); white-space: nowrap; }
+  .days time::before { content: "+ " / ""; color: var(--accent); }
+  .days details[open] time::before { content: "- " / ""; }
+  .days summary:hover time { color: var(--ink); }
+  .day-list { margin: 0 0 0.6rem 2ch; }
+  .day-list li:last-child { border-block-end: 0; }
+  .day-more { margin: 0 0 0.75rem 2ch; color: var(--muted); font-size: 0.9rem; }
   .track { display: block; block-size: 0.8rem; }
   .bar { display: block; block-size: 100%; inline-size: max(2px, calc(var(--w) * 1%)); background: var(--accent); }
   .days .n { text-align: end; font-weight: 700; }
@@ -224,7 +238,7 @@
   .move > span + span::before { content: " → " / " to "; color: var(--muted); font-weight: 400; }
   .empty { margin: 0; color: var(--muted); max-inline-size: 70ch; text-wrap: pretty; grid-column: 1 / -1; }
   @media (width < 40em) {
-    .days li { grid-template-columns: 11ch minmax(0, 1fr) 4ch; }
+    .days summary { grid-template-columns: 13ch minmax(0, 1fr) 4ch; }
     .days .mix { grid-column: 1 / -1; }
   }
 
@@ -548,6 +562,8 @@
     unknown: "unknown",
   };
 
+  const ownerText = e => (e.owner ? `${e.owner}${e.owner_country ? `, ${country(e.owner_country)}` : ""}` : "");
+
   function renderBoard(b) {
     const hours = Number.isInteger(b.window_hours) ? b.window_hours : b.window_hours.toFixed(1);
     if (!b.total) {
@@ -562,7 +578,7 @@
     boardList.replaceChildren(...b.entries.map(e => h("li", { class: VERDICT_ZONE[e.verdict] || "z-unknown" },
       h("a", { href: `/?d=${encodeURIComponent(e.domain)}` }, e.domain),
       h("span", { class: "v" }, SHORT[e.verdict] || e.verdict),
-      h("span", { class: "o" }, e.owner ? `${e.owner}${e.owner_country ? `, ${country(e.owner_country)}` : ""}` : ""),
+      h("span", { class: "o" }, ownerText(e)),
     )));
     const where = b.storage === "postgres"
       ? "Stored in Postgres, shared by every copy of this app."
@@ -599,15 +615,25 @@
       ` ${x.domains === 1 ? "domain" : "domains"}.`);
 
     const max = Math.max(1, ...x.days.map(d => d.domains));
-    histDays.replaceChildren(...x.days.map(d => h("li", {},
-      h("time", { datetime: d.day }, DAY.format(new Date(`${d.day}T00:00:00Z`))),
-      h("span", { class: "track", "aria-hidden": "true" },
-        h("span", { class: "bar", style: `--w:${(100 * d.domains / max).toFixed(1)}` })),
-      h("span", { class: "n" }, d.domains, h("span", { class: "sr-only" }, d.domains === 1 ? " domain:" : " domains:")),
-      h("span", { class: "mix" }, Object.entries(d.counts).flatMap(([code, n], i) => [
-        i ? " · " : null, h("span", { class: VERDICT_ZONE[code] || "z-unknown" }, h("b", {}, n), ` ${SHORT[code] || code}`),
-      ])),
-    )));
+    // Keep the days someone opened open when the history refreshes.
+    const opened = new Set([...histDays.querySelectorAll("details[open]")].map(el => el.dataset.day));
+    histDays.replaceChildren(...x.days.map(d => h("li", {}, h("details", { "data-day": d.day, open: opened.has(d.day) ? "" : null },
+      h("summary", {},
+        h("time", { datetime: d.day }, DAY.format(new Date(`${d.day}T00:00:00Z`))),
+        h("span", { class: "track", "aria-hidden": "true" },
+          h("span", { class: "bar", style: `--w:${(100 * d.domains / max).toFixed(1)}` })),
+        h("span", { class: "n" }, d.domains, h("span", { class: "sr-only" }, d.domains === 1 ? " domain:" : " domains:")),
+        h("span", { class: "mix" }, Object.entries(d.counts).flatMap(([code, n], i) => [
+          i ? " · " : null, h("span", { class: VERDICT_ZONE[code] || "z-unknown" }, h("b", {}, n), ` ${SHORT[code] || code}`),
+        ])),
+      ),
+      h("ol", { class: "board-list day-list" }, d.entries.map(e => h("li", { class: VERDICT_ZONE[e.verdict] || "z-unknown" },
+        h("a", { href: `/?d=${encodeURIComponent(e.domain)}` }, e.domain),
+        h("span", { class: "v" }, SHORT[e.verdict] || e.verdict),
+        h("span", { class: "o" }, ownerText(e)),
+      ))),
+      d.domains > d.entries.length ? h("p", { class: "day-more" }, `and ${d.domains - d.entries.length} more`) : null,
+    ))));
     if (!x.days.length) histDays.replaceChildren(h("li", {}, h("span", { class: "empty" }, `Nothing checked in the last ${x.days_shown} days.`)));
 
     if (x.changes.length) {
@@ -624,7 +650,7 @@
     const where = x.storage === "postgres"
       ? "Every lookup that goes on the board is kept in Postgres."
       : "Kept in memory on this server, so the history starts over on restart.";
-    histMeta.textContent = `${where} Days in UTC, from the last ${plural(x.days_shown, "day", "days")}.${more}`;
+    histMeta.textContent = `${where} Open a day to see what was checked. Days in UTC, from the last ${plural(x.days_shown, "day", "days")}.${more}`;
     hist.hidden = false;
   }
 
@@ -640,7 +666,7 @@
 
   function refresh() { loadBoard(); loadHistory(); }
 
-  for (const list of [boardList, histMoves]) {
+  for (const list of [boardList, histDays, histMoves]) {
     list.addEventListener("click", e => {
       const a = e.target.closest("a");
       if (!a || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;

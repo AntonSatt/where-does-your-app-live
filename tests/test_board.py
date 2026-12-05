@@ -147,11 +147,26 @@ HISTORY = [
 def test_history_counts_each_domain_once_per_day_with_its_last_verdict():
     h = history_from_entries(HISTORY, days=14, changes=20, now=utc(5, 12))
     assert (h["lookups"], h["domains"], h["since"]) == (9, 4, HISTORY[0].at)
-    assert h["days"] == [  # newest first, only days with lookups, old.com is outside the 14 days
-        {"day": "2026-12-05", "domains": 3, "counts": {"european": 1, "us_front_door": 1, "unknown": 1}},
-        {"day": "2026-12-04", "domains": 2, "counts": {"european": 1, "us_owned": 1}},
-        {"day": "2026-12-03", "domains": 1, "counts": {"european": 1}},
+    assert [(d["day"], d["domains"], d["counts"]) for d in h["days"]] == [  # newest first, old.com is outside the 14 days
+        ("2026-12-05", 3, {"european": 1, "us_front_door": 1, "unknown": 1}),
+        ("2026-12-04", 2, {"european": 1, "us_owned": 1}),
+        ("2026-12-03", 1, {"european": 1}),
     ]
+
+
+def test_history_lists_each_days_domains_most_recent_first():
+    h = history_from_entries(HISTORY, days=14, changes=20, now=utc(5, 12))
+    # a.com and b.com were last checked at the same minute on the 5th: by name, then c.com.
+    assert h["days"][0]["entries"] == [
+        {"domain": "a.com", "verdict": "us_front_door", "owner": "Cloudflare", "owner_country": "US"},
+        {"domain": "b.com", "verdict": "unknown", "owner": None, "owner_country": None},
+        {"domain": "c.com", "verdict": "european", "owner": "UpCloud", "owner_country": "FI"},
+    ]
+    assert [e["domain"] for e in h["days"][1]["entries"]] == ["b.com", "a.com"]
+
+    capped = history_from_entries(HISTORY, days=14, changes=20, per_day=2, now=utc(5, 12))
+    assert capped["days"][0]["domains"] == 3  # the count covers every domain
+    assert [e["domain"] for e in capped["days"][0]["entries"]] == ["a.com", "b.com"]
 
 
 def test_history_changes_ignore_unknown_and_keep_the_latest_move():

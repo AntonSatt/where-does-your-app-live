@@ -108,8 +108,8 @@ memory and says so on the page, so lookups keep working either way.
 
 Below the board, the page keeps the long view: how many lookups and domains
 since the first one, the domains checked per day for the last 14 days (UTC,
-each domain counted once with its last verdict of the day), and the domains
-whose verdict has changed. A change is the reason to keep history at all: a
+each domain counted once with its last verdict of the day; open a day to see
+which domains they were), and the domains whose verdict has changed. A change is the reason to keep history at all: a
 company that moves off AWS, or puts Cloudflare in front, shows up there.
 Changes to or from "unknown" don't count, since that usually means a lookup
 that half failed rather than a move. Only what goes on the board is kept, so
@@ -142,7 +142,8 @@ the count per verdict, and where the board is stored (`postgres` or
 `memory`).
 
 `/api/history` returns the totals since the first lookup, one row per day
-with lookups in the last 14 days (domains and count per verdict), and the
+with lookups in the last 14 days (the count per verdict and up to 50 of the
+day's domains, most recently checked first), and the
 latest change per domain whose verdict moved, newest first. Answers are
 reused for 30 seconds, and a lookup on the same replica clears them.
 Interactive docs at `/api/docs`.
