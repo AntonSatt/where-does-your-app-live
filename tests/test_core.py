@@ -32,7 +32,11 @@ def test_normalize_accepts(raw, expected):
     assert normalize(raw) == expected
 
 
-@pytest.mark.parametrize("raw", ["", "   ", "localhost", "foo", "a..b.com", "-bad.com", "bad-.com", "1.2.3", "x" * 300 + ".com"])
+@pytest.mark.parametrize("raw", [
+    "", "   ", "localhost", "foo", "a..b.com", "-bad.com", "bad-.com", "1.2.3", "x" * 300 + ".com",
+    # Never public: cluster, local network and reserved names.
+    "kubernetes.default.svc.cluster.local", "printer.local", "db.internal", "app.localhost", "x.test", "1.0.0.127.in-addr.arpa",
+])
 def test_normalize_rejects(raw):
     with pytest.raises(InputError):
         normalize(raw)
@@ -261,3 +265,19 @@ def test_outside_europe():
 
 def test_no_hosts():
     assert judge([], []).code == "unknown"
+
+
+def test_resolver_asks_only_public_servers(monkeypatch, tmp_path):
+    """Never the system resolver: it knows cluster, cloud and tailnet names."""
+    from app.lookup import DEFAULT_DNS_SERVERS, Resolver, dns_servers
+
+    monkeypatch.delenv("DNS_SERVERS", raising=False)
+    r = Resolver()._resolver
+    assert [str(n) for n in r.nameservers] == DEFAULT_DNS_SERVERS.split(",")
+    assert r.search == [] and not r.use_search_by_default  # no search domains like apps.svc.cluster.local
+
+    monkeypatch.setenv("DNS_SERVERS", " 86.54.11.100 , 2a13:1001::86:54:11:100 ")
+    assert dns_servers() == ["86.54.11.100", "2a13:1001::86:54:11:100"]
+    monkeypatch.setenv("DNS_SERVERS", "dns.example.net")
+    with pytest.raises(ValueError):
+        dns_servers()

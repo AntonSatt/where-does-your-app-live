@@ -20,6 +20,9 @@ with Ankra.
 1. **DNS:** the CNAME chain and the public IPv4 and IPv6 addresses. The chain
    often names the platform outright (`*.cloudfront.net`, `*.vercel-dns.com`,
    `*.azurefd.net`, `*.eu-north-1.elb.amazonaws.com`).
+   The app asks a public resolver directly, never the server's own, so it
+   sees a domain the way the internet does. It never connects to the
+   domain's servers or fetches anything from them.
 2. **Network owner:** each address is looked up in
    [RIPEstat](https://stat.ripe.net/docs/data-api/): which network (ASN)
    announces it, who holds that network and where it is registered.
@@ -65,6 +68,15 @@ The app is a plain ASGI app (`app.main:app`) that listens on `$PORT`
 (default 8000), needs no secrets, and answers `GET /healthz` for health
 checks. Postgres is optional (see below). It makes outbound HTTPS calls to
 stat.ripe.net, ip-ranges.amazonaws.com and www.gstatic.com, and DNS lookups.
+
+Domain lookups go straight to public resolvers on port 53: Quad9's
+unfiltered service (9.9.9.10 and 149.112.112.10) unless `DNS_SERVERS` lists
+others, as comma-separated IP addresses. The server's own resolver would
+answer for names the public internet doesn't have, like Kubernetes services
+or a cloud provider's internal network, and let anyone probe which exist.
+On a network that blocks outgoing DNS, point `DNS_SERVERS` at a resolver
+that network allows. Local and reserved names (`.local`, `.internal`,
+`.arpa` and the like) are turned away before any lookup.
 
 ## Tonight's board
 

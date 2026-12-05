@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import os
 import re
 import time
 from dataclasses import asdict
@@ -30,6 +31,23 @@ MAX_V6 = 2
 RESULT_TTL = 300
 
 _LABEL = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$")
+
+# Quad9 without its malware filter, run by a Swiss foundation. The filtered
+# 9.9.9.9 would call the domains it blocks nonexistent.
+DEFAULT_DNS_SERVERS = "9.9.9.10,149.112.112.10"
+
+# Top-level names that never exist on the public internet. The public
+# resolver answers them with NXDOMAIN anyway; this only gives a clearer message.
+RESERVED_TLDS = {"localhost", "local", "internal", "test", "invalid", "example", "onion", "alt", "arpa"}
+
+
+def dns_servers() -> list[str]:
+    """The resolvers to ask: DNS_SERVERS (comma-separated IP addresses), or Quad9."""
+    raw = os.environ.get("DNS_SERVERS", "").strip() or DEFAULT_DNS_SERVERS
+    servers = [s.strip() for s in raw.split(",") if s.strip()]
+    for s in servers:
+        ipaddress.ip_address(s)  # a typo fails at startup, not on the first lookup
+    return servers
 
 
 class InputError(ValueError):
@@ -78,12 +96,26 @@ def normalize(raw: str) -> str:
         raise InputError("That doesn't look like a domain.")
     if labels[-1].isdigit():
         raise InputError("That doesn't look like a domain.")
+    if labels[-1] in RESERVED_TLDS:
+        raise InputError("That's a local or reserved name, not a public domain.")
     return host
 
 
 class Resolver:
-    def __init__(self) -> None:
-        self._resolver = dns.asyncresolver.Resolver()
+    """Asks public resolvers directly, never the server's own.
+
+    The resolver a server is configured with knows names the public internet
+    doesn't: Kubernetes services (*.svc.cluster.local), the cloud provider's
+    internal network, a tailnet. Asking it would let anyone probe which of
+    those exist. And the app should show how the internet sees a domain, not
+    how this server does. Only domain lookups go this way; Postgres and the
+    HTTPS calls still use the system resolver.
+    """
+
+    def __init__(self, nameservers: list[str] | None = None) -> None:
+        # configure=False: no /etc/resolv.conf, so no search domains either.
+        self._resolver = dns.asyncresolver.Resolver(configure=False)
+        self._resolver.nameservers = nameservers or dns_servers()
         self._resolver.lifetime = 5.0
 
     async def _query(self, name: str, rdtype: str, attempts: int = 2) -> tuple[list[str], list[str]]:
