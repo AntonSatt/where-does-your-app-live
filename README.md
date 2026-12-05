@@ -92,6 +92,17 @@ Every lookup is kept; the board shows the latest one per domain. If Postgres
 is unreachable at startup the app retries for a while, then falls back to
 memory and says so on the page, so lookups keep working either way.
 
+### History
+
+Below the board, the page keeps the long view: how many lookups and domains
+since the first one, the domains checked per day for the last 14 days (UTC,
+each domain counted once with its last verdict of the day), and the domains
+whose verdict has changed. A change is the reason to keep history at all: a
+company that moves off AWS, or puts Cloudflare in front, shows up there.
+Changes to or from "unknown" don't count, since that usually means a lookup
+that half failed rather than a move. Only what goes on the board is kept, so
+`board=false` lookups never reach the history either.
+
 To try it locally with Postgres:
 
 ```bash
@@ -105,6 +116,7 @@ DATABASE_URL=postgresql://postgres@127.0.0.1:55432/postgres .venv/bin/python -m 
 ```bash
 curl "http://localhost:8000/api/lookup?domain=example.com"
 curl "http://localhost:8000/api/board"
+curl "http://localhost:8000/api/history"
 ```
 
 `/api/lookup` takes a domain, a URL or an IP address. It returns the verdict,
@@ -115,7 +127,13 @@ answers for hours. Every lookup goes on the public board unless you add
 
 `/api/board` returns the latest verdict per domain checked within the window,
 the count per verdict, and where the board is stored (`postgres` or
-`memory`). Interactive docs at `/api/docs`.
+`memory`).
+
+`/api/history` returns the totals since the first lookup, one row per day
+with lookups in the last 14 days (domains and count per verdict), and the
+latest change per domain whose verdict moved, newest first. Answers are
+reused for 30 seconds, and a lookup on the same replica clears them.
+Interactive docs at `/api/docs`.
 
 ## Tests
 
@@ -124,9 +142,10 @@ the count per verdict, and where the board is stored (`postgres` or
 .venv/bin/python scripts/check_owners.py # verify the owner table against RIPEstat
 ```
 
-The Postgres test runs when `TEST_DATABASE_URL` points at a database, for
-example the container above. It works in a throwaway schema and drops it
-afterwards.
+The Postgres tests run when `TEST_DATABASE_URL` points at a database, for
+example the container above. They work in a throwaway schema and drop it
+afterwards. One of them holds the history's SQL to the same answer as the
+in-memory version.
 
 ## Roadmap
 

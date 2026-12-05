@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -13,11 +14,13 @@ from fastapi.responses import FileResponse, JSONResponse
 
 from .board import (
     COUNTED,
+    HISTORY_DAYS,
     SHOWN,
     WINDOW_HOURS,
     configured_dsn,
     connect_later,
     entry_from_result,
+    history_to_json,
     open_board,
     summarize,
     window_start,
@@ -29,6 +32,10 @@ from .ripestat import RipeStat, UpstreamError
 
 STATIC = Path(__file__).parent / "static"
 REQUEST_TIMEOUT = 25
+# The history reads the whole table, and its route has no rate limit, so an
+# answer is reused for a short while. A lookup on this replica clears it.
+HISTORY_TTL = 30
+_history: dict = {}
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
@@ -87,6 +94,7 @@ async def lookup(
             await app.state.board.record(entry)
         except Exception:  # noqa: BLE001 - the board is a bonus; the answer still goes out
             log.exception("could not record %s on the board", entry.domain)
+        _history.clear()
     return result
 
 
@@ -107,6 +115,24 @@ async def board():
         "counts": summarize(entries),
         "entries": [e.to_json() for e in entries[:SHOWN]],
     }
+
+
+@app.get("/api/history")
+async def history():
+    """Every lookup ever kept: domains per day for the last HISTORY_DAYS days
+    (UTC, only days with lookups) and the domains whose verdict changed."""
+    store = app.state.board
+    hit = _history.get("hit")
+    if hit and hit[0] is store and hit[1] > time.monotonic():
+        return hit[2]
+    try:
+        body = history_to_json(await store.history())
+    except Exception:  # noqa: BLE001
+        log.exception("could not read the history")
+        return _error(503, "The history isn't available right now.")
+    body = {"storage": store.storage, "days_shown": HISTORY_DAYS, **body}
+    _history["hit"] = (store, time.monotonic() + HISTORY_TTL, body)
+    return body
 
 
 @app.get("/healthz")

@@ -6,7 +6,16 @@ from datetime import datetime, timedelta, timezone
 from fastapi.testclient import TestClient
 
 from app import main
-from app.board import Entry, MemoryBoard, configured_dsn, connect_later, entry_from_result, summarize
+from app.board import (
+    Entry,
+    MemoryBoard,
+    configured_dsn,
+    connect_later,
+    entry_from_result,
+    history_from_entries,
+    history_to_json,
+    summarize,
+)
 
 
 def test_connect_later_moves_the_board_once_postgres_answers():
@@ -116,3 +125,78 @@ def test_api_records_lookups_on_the_board():
     # board=false answers as usual but keeps the domain off the public board.
     assert client.get("/api/lookup", params={"domain": "intranet.example.com", "board": "false"}).status_code == 200
     assert [e["domain"] for e in client.get("/api/board").json()["entries"]] == ["hetzner.com"]
+
+
+def utc(day, hour=12):
+    return datetime(2026, 12, day, hour, tzinfo=timezone.utc)
+
+
+HISTORY = [
+    Entry("old.com", "european", None, None, datetime(2026, 11, 1, 12, tzinfo=timezone.utc)),
+    Entry("a.com", "european", "Hetzner", "DE", utc(3, 10)),
+    Entry("a.com", "european", "Hetzner", "DE", utc(4, 9)),
+    Entry("b.com", "us_owned", "Amazon Web Services", "US", utc(4, 10)),
+    Entry("a.com", "us_front_door", "Cloudflare", "US", utc(5, 8)),
+    Entry("c.com", "unknown", None, None, utc(5, 9)),
+    Entry("c.com", "european", "UpCloud", "FI", utc(5, 10)),
+    Entry("a.com", "us_front_door", "Cloudflare", "US", utc(5, 11)),
+    Entry("b.com", "unknown", None, None, utc(5, 11)),
+]
+
+
+def test_history_counts_each_domain_once_per_day_with_its_last_verdict():
+    h = history_from_entries(HISTORY, days=14, changes=20, now=utc(5, 12))
+    assert (h["lookups"], h["domains"], h["since"]) == (9, 4, HISTORY[0].at)
+    assert h["days"] == [  # newest first, only days with lookups, old.com is outside the 14 days
+        {"day": "2026-12-05", "domains": 3, "counts": {"european": 1, "us_front_door": 1, "unknown": 1}},
+        {"day": "2026-12-04", "domains": 2, "counts": {"european": 1, "us_owned": 1}},
+        {"day": "2026-12-03", "domains": 1, "counts": {"european": 1}},
+    ]
+
+
+def test_history_changes_ignore_unknown_and_keep_the_latest_move():
+    h = history_from_entries(HISTORY, days=14, changes=20, now=utc(5, 12))
+    # c.com went unknown -> european and b.com us_owned -> unknown: neither is a move.
+    assert h["changed"] == 1
+    assert h["changes"] == [{"domain": "a.com", "from": "european", "to": "us_front_door", "at": utc(5, 8)}]
+
+    flip = [Entry("d.com", "european", None, None, utc(1)), Entry("d.com", "us_owned", None, None, utc(2)),
+            Entry("d.com", "european", None, None, utc(3)), Entry("e.com", "european", None, None, utc(1)),
+            Entry("e.com", "non_european", None, None, utc(4))]
+    h = history_from_entries(flip, days=14, changes=1, now=utc(5))
+    assert h["changed"] == 2  # counted in full, listed up to the limit
+    assert h["changes"] == [{"domain": "e.com", "from": "european", "to": "non_european", "at": utc(4)}]
+    d_only = history_from_entries(flip[:3], days=14, changes=5, now=utc(5))
+    assert [(c["from"], c["to"]) for c in d_only["changes"]] == [("us_owned", "european")]
+
+
+def test_history_of_an_empty_board():
+    h = history_from_entries([], days=14, changes=20)
+    assert h == {"since": None, "lookups": 0, "domains": 0, "changed": 0, "days": [], "changes": []}
+    assert history_to_json(h)["since"] is None
+
+
+def test_memory_board_keeps_every_lookup_for_the_history():
+    board = MemoryBoard(max_items=3)
+
+    async def run():
+        for i in range(4):
+            await board.record(Entry("a.com", "european" if i % 2 else "us_owned", None, None, at(10 - i)))
+        return await board.history(), await board.recent(at(60), 10)
+
+    h, recent = asyncio.run(run())
+    assert h["lookups"] == 3  # the oldest fell off
+    assert [e.domain for e in recent] == ["a.com"]  # the board still shows one row per domain
+
+
+def test_api_history_follows_new_lookups():
+    main.app.state.board = MemoryBoard()
+    main.app.state.lookup = FakeLookup()
+    client = TestClient(main.app)
+
+    assert client.get("/api/history").json()["lookups"] == 0
+    client.get("/api/lookup", params={"domain": "hetzner.com"})
+    body = client.get("/api/history").json()
+    assert body["storage"] == "memory" and body["days_shown"] == 14
+    assert body["lookups"] == 1 and body["days"][0]["counts"] == {"european": 1}
+    assert body["since"].endswith("+00:00")
