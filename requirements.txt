@@ -1,5 +1,5 @@
 fastapi==0.165.0
-uvicorn[standard]==0.54.0
-httpx==0.28.1
+uvicorn[standard]==0.55.0
+httpx==0.29.0
 dnspython==2.9.2
 asyncpg==0.32.0
