@@ -160,6 +160,11 @@ example the container above. They work in a throwaway schema and drop it
 afterwards. One of them holds the history's SQL to the same answer as the
 in-memory version.
 
+GitHub Actions runs `pytest` with a database for every pull request, then
+builds the ARM64 image and starts it. A push to `main` also publishes that
+image, `ghcr.io/antonsatt/where-does-your-app-live`, with the commit as its
+tag.
+
 ## Roadmap
 
 - **Deep scan:** fetch the page and check every third-party host it loads
