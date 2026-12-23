@@ -2,8 +2,8 @@ name: Build and publish image
 
 # Builds an ARM64 image for a k3s node and publishes it to GHCR with an
 # immutable commit tag. Deploying is a separate, reviewed change: bump the tag
-# in the infrastructure repository's manifest. Pull requests (Dependabot's
-# included) run the same tests, build and smoke test, but publish nothing.
+# in the infrastructure repository's manifest. Pull requests run the same tests,
+# build and smoke test, but publish nothing.
 
 on:
   push:
@@ -26,27 +26,40 @@ concurrency:
 
 permissions:
   contents: read
-  packages: write
 
 env:
-  IMAGE_NAME: ghcr.io/antonsatt/where-does-your-app-live
+  IMAGE: ghcr.io/antonsatt/where-does-your-app-live:${{ github.sha }}
 
 jobs:
-  build-and-publish:
-    name: Test, build, smoke-test and publish
+  test:
+    name: Test, build and smoke-test
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 20
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 127.0.0.1:55432:5432
+        options: --health-cmd "pg_isready -U postgres" --health-interval 2s --health-retries 15
 
     steps:
       - name: Check out source
         uses: actions/checkout@v6
 
+      - name: Find the image's Python version
+        id: python
+        run: sed -nE 's/^FROM python:([0-9]+\.[0-9]+).*/version=\1/p' Dockerfile >> "${GITHUB_OUTPUT}"
+
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
-          python-version: "3.13"
+          python-version: ${{ steps.python.outputs.version }}
 
       - name: Run tests
+        env:
+          TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:55432/postgres
         run: |
           set -euo pipefail
           python -m pip install --quiet -r requirements.txt -r requirements-dev.txt
@@ -58,7 +71,7 @@ jobs:
           docker build --pull \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
-            --tag "${IMAGE_NAME}:${GITHUB_SHA}" \
+            --tag "${IMAGE}" \
             .
 
       - name: Smoke-test image
@@ -69,7 +82,7 @@ jobs:
           # lives in memory.
           docker run --detach --name smoke --read-only --tmpfs /tmp \
             --cap-drop ALL --security-opt no-new-privileges \
-            --publish 8000:8000 "${IMAGE_NAME}:${GITHUB_SHA}"
+            --publish 8000:8000 "${IMAGE}"
           for attempt in $(seq 1 30); do
             if curl --silent --fail http://127.0.0.1:8000/healthz; then
               echo
@@ -87,14 +100,43 @@ jobs:
           echo
           docker rm --force smoke
 
+      - name: Save the tested image
+        if: github.ref == 'refs/heads/main'
+        run: docker save --output image.tar "${IMAGE}"
+
+      - name: Hand it over to the publish job
+        if: github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v7
+        with:
+          name: image
+          path: image.tar
+          retention-days: 1
+
+  # The only job that may write to GHCR. It publishes the image that was tested.
+  publish:
+    name: Publish
+    needs: test
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    permissions:
+      packages: write
+
+    steps:
+      - name: Fetch the tested image
+        uses: actions/download-artifact@v8
+        with:
+          name: image
+
+      - name: Load it
+        run: docker load --input image.tar
+
       - name: Log in to GHCR
-        if: github.event_name != 'pull_request'
         run: |
           printf '%s' "${{ secrets.GITHUB_TOKEN }}" | \
             docker login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
 
       - name: Publish immutable tag
-        if: github.event_name != 'pull_request'
         run: |
-          docker push "${IMAGE_NAME}:${GITHUB_SHA}"
-          echo "Published ${IMAGE_NAME}:${GITHUB_SHA}" >> "${GITHUB_STEP_SUMMARY}"
+          docker push "${IMAGE}"
+          echo "Published ${IMAGE}" >> "${GITHUB_STEP_SUMMARY}"
