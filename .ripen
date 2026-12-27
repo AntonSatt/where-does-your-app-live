@@ -1,0 +1,5 @@
+# How ripen rolls this out, and what its AI needs to know.
+[rollout]
+	with = app where-does-your-app-live
+[about]
+	text = "Öppen mot internet. FastAPI med Postgres 18. Slår upp domännamn som besökaren skriver in. Ingen inloggning."
